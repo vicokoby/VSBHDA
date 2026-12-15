@@ -118,4 +118,8 @@ void *fread( void *, int, int, void *);
 #define TSF_IMPLEMENTATION
 #include "tsf/TSF.H"
 
+/* VSBHDA extensions ( need the internals of TSF.H ) */
+#define TSFEXT_IMPLEMENTATION
+#include "TSFEXT.H"
+
 #endif

@@ -12,6 +12,7 @@
 #include "VMPU.H"
 #if SOUNDFONT
 #include "tsf/TSF.H"
+#include "TSFEXT.H"
 #endif
 
 #if VMPU
@@ -29,8 +30,7 @@ struct VMPU_s {
     int didx;           /* index for current msg data */
     unsigned char status;
     unsigned char channel;
-    unsigned char data_in; /* byte to be read from data port */
-    unsigned char cnt;     /* data in byte count */
+    unsigned char prog[16]; /* current program of each channel, 0xff=unknown */
     unsigned char data[32]; /* data for current msg */
     unsigned char buffer[BUFSIZE];
 };
@@ -44,32 +44,134 @@ static const unsigned char gm_reset[4] = { 0x7E, 0x7F, 0x09, 0x01 };
 /* 0x330: data port
  * 0x331: read: status port
  *       write: command port
- * status port:
- * bit 6: 0=ready to write cmd or MIDI data; 1=interface busy
+ * status port ( like DOSBox, bits 0-5 are 1 ):
+ * bit 6: 0=ready to write cmd or MIDI data; 1=interface busy ( never set: see below )
  * bit 7: 0=data ready to read; 1=no data at data port
  * command port:
  *  0xff: reset - triggers ACK (FE) to be read from data port
  *  0x3f: set to UART mode - triggers ACK (FE) to be read from data port
+ *  every other command is acknowledged as well ( DOSBox does the same ), and the
+ *  "request" commands 0xAB, 0xAC, 0xAD and 0xAF additionally return a byte.
+ *
+ * Behaviour copied from DOSBox, because games written for the MT-32 are known to
+ * work with it:
+ * - a read of the data port while nothing is queued returns 0xFE ( ACK ), so that
+ *   loops like "while ( inp(0x330) != 0xFE )" end, even if the game didn't poll the status.
+ * - the interface is never reported as busy. The MIDI data are buffered and are processed
+ *   by the sound ISR; if a game waits for "not busy" with interrupts disabled ( e.g. while
+ *   it uploads a bank of instruments ) the buffer can never be emptied and the game hangs.
+ *   Data which doesn't fit into the buffer is dropped instead.
  */
+
+#define MPU_ACK 0xFE
+#define MPU_VERSION 0x15
+#define MPU_REVISION 0x01
+#define VMPU_SYSEX_KEEP 16 /* # of data bytes of a sysex message which are buffered; the rest is never used */
+#define VMPU_STUCK_POLLS 100000 /* # of status reads in a row ( without any other access ) which are taken as "game waits for data" */
+
+static uint8_t mpu_queue[16]; /* bytes to be read from the data port ( ACKs, replies ) */
+static uint8_t mpu_qcnt = 0;
+static uint32_t mpu_polls = 0;  /* consecutive status reads */
+#ifdef _DEBUG
+static uint32_t dbg_maxpolls = 0, dbg_unstuck = 0, dbg_bytes = 0, dbg_dropped = 0, dbg_sxbytes = 0, dbg_sxdropped = 0, dbg_sysex = 0;
+#endif
+
+static void mpu_queuebyte( uint8_t b )
+//////////////////////////////////////
+{
+	if ( mpu_qcnt < sizeof(mpu_queue) )
+		mpu_queue[mpu_qcnt++] = b;
+}
+
+static void mpu_command( uint8_t cmd )
+//////////////////////////////////////
+{
+	switch ( cmd ) {
+	case 0xff: /* reset: pending bytes are discarded */
+		mpu_qcnt = 0;
+		break;
+	case 0xab: /* request and clear recording counter */
+		mpu_queuebyte( MPU_ACK );
+		mpu_queuebyte( 0 );
+		return;
+	case 0xac: /* request version */
+		mpu_queuebyte( MPU_ACK );
+		mpu_queuebyte( MPU_VERSION );
+		return;
+	case 0xad: /* request revision */
+		mpu_queuebyte( MPU_ACK );
+		mpu_queuebyte( MPU_REVISION );
+		return;
+	case 0xaf: /* request tempo */
+		mpu_queuebyte( MPU_ACK );
+		mpu_queuebyte( 100 );
+		return;
+	}
+	mpu_queuebyte( MPU_ACK );
+}
+
+#if SOUNDFONT
+static void mpu_put( uint8_t value )
+////////////////////////////////////
+{
+	/* if the buffer is full the new byte is dropped; the old code wrapped widx
+	 * onto ridx, which made the buffer look empty and lost all pending data.
+	 */
+	if ( ((vmpu.widx + 1) & (BUFSIZE-1)) != vmpu.ridx ) {
+		vmpu.buffer[vmpu.widx++] = value;
+		vmpu.widx &= BUFSIZE-1;
+#ifdef _DEBUG
+		dbg_bytes++;
+#endif
+	}
+#ifdef _DEBUG
+	else dbg_dropped++;
+#endif
+}
+#endif
 
 static void VMPU_Write(uint16_t port, uint8_t value)
 ////////////////////////////////////////////////////
 {
-	//dbgprintf(("VMPU_Write(%X, %X)\n", port, value ));
+#if SOUNDFONT
+	static uint8_t insysex = 0; /* 1=inside a sysex message */
+	static uint8_t sxcnt = 0;   /* # of data bytes of the current sysex message which have been buffered */
+#endif
+	mpu_polls = 0;
 	if ( port == gvars.mpu + 1 ) {	/* command port? */
-		/* reset or UART mode? */
-		if ( value == 0xff || value == 0x3f ) {
-			vmpu.data_in = 0xfe;
-			vmpu.cnt = 1;
-		}
+		dbgprintf(( "VMPU_Write(%X, %X) cmd\n", port, value ));
+		mpu_command( value );
 	} else {
 #if SOUNDFONT
-		vmpu.buffer[vmpu.widx++] = value;
-		vmpu.widx &= BUFSIZE-1;
-# ifdef _DEBUG
-		if ( vmpu.widx == vmpu.ridx )
-			dbgprintf(("VMPU_Write(%X, %X): buffer overflow at index %u\n", port, value, vmpu.widx));
-# endif
+		/* The data are processed later by the sound ISR. A bank of instruments for the MT-32 is
+		 * uploaded as many sysex messages with some hundred bytes each, which would overflow the
+		 * buffer if the game sends them faster than the ISR runs. But only the first bytes of a
+		 * sysex message are ever looked at ( the header ), so the rest isn't buffered at all.
+		 * System realtime bytes ( except 0xFF ) are ignored by the parser anyway.
+		 */
+		if ( value >= 0xF8 && value != 0xFF )
+			return;
+		if ( value & 0x80 ) { /* a status byte also ends a sysex message which is still running */
+#ifdef _DEBUG
+			if ( value == 0xF0 ) dbg_sysex++;
+#endif
+			insysex = ( value == 0xF0 );
+			sxcnt = 0;
+			mpu_put( value );
+		} else if ( insysex ) {
+			if ( sxcnt < VMPU_SYSEX_KEEP ) {
+				sxcnt++;
+					mpu_put( value );
+#ifdef _DEBUG
+				dbg_sxbytes++;
+#endif
+			}
+#ifdef _DEBUG
+			else dbg_sxdropped++;
+#endif
+		} else {
+			mpu_put( value );
+		}
 #endif
 	}
 	return;
@@ -80,21 +182,39 @@ static uint8_t VMPU_Read(uint16_t port)
 {
 	/* data port? */
 	if ( port == gvars.mpu ) {
-		vmpu.cnt = 0;
 		/* reading port 0x330 should reset MPU-401 interrupt status bit in mixer reg 0x82! */
-		//dbgprintf(("VMPU_Read(%X)=%x\n", port, vmpu.data_in ));
-		return vmpu.data_in;
+		uint8_t rc = MPU_ACK; /* nothing queued: ACK, like DOSBox */
+		mpu_polls = 0;
+		if ( mpu_qcnt ) {
+			rc = mpu_queue[0];
+			mpu_qcnt--;
+			memmove( mpu_queue, mpu_queue + 1, mpu_qcnt );
+		}
+		return rc;
 	} else {
 		/* status port
-		 * bit 6: 1=interface busy, don't write
-		 * bit 7: 1=no data to read
+		 * bit 6: 1=interface busy ( never )
+		 * bit 7: 1=no data
 		 */
-		uint8_t rc = vmpu.cnt ? 0x3f : 0xbf;
-#if SOUNDFONT
-		return rc | (( vmpu.widx - vmpu.ridx ) == -1 ? 0x40 : 0);
-#else
-		return rc;
+		if ( mpu_qcnt == 0 ) {
+			/* If a game reads the status again and again without doing anything else, it waits for
+			 * data which will never come ( e.g. the reply of an MT-32 to a sysex request ). A real
+			 * interface would have answered, or the game would have given up after its timeout.
+			 * Supply an ACK so that the game can't hang forever.
+			 */
+			if ( ++mpu_polls >= VMPU_STUCK_POLLS ) {
+				mpu_polls = 0;
+				mpu_queuebyte( MPU_ACK );
+#ifdef _DEBUG
+				dbg_unstuck++;
+				dbgprintf(( "VMPU_Read(%X): %u status reads in a row, ACK supplied\n", port, VMPU_STUCK_POLLS ));
 #endif
+			}
+#ifdef _DEBUG
+			if ( mpu_polls > dbg_maxpolls ) dbg_maxpolls = mpu_polls;
+#endif
+		}
+		return 0x3f | ( mpu_qcnt ? 0 : 0x80 );
 	}
 }
 
@@ -121,6 +241,7 @@ static uint8_t VMPU_Acc(uint16_t port, uint8_t val, uint16_t flags)
 static void reset(void)
 ///////////////////////
 {
+    memset(vmpu.prog, 0xff, sizeof(vmpu.prog));
     tsf_reset(tsfrenderer);
     tsf_channel_set_bank_preset(tsfrenderer, 9, 128, 0);
     tsf_set_volume(tsfrenderer, 1.0f);
@@ -138,6 +259,15 @@ void VMPU_Process_Messages(void)
     int oldridx = vmpu.ridx;
 #endif
     for ( ;vmpu.ridx != vmpu.widx; vmpu.ridx++, vmpu.ridx &= BUFSIZE-1 ) {
+        /* system realtime messages (clock, active sensing, ...) may appear anywhere,
+         * even inside another message, and must not change the current status.
+         * 0xFF is kept as "reset" (see below).
+         */
+        if ( vmpu.buffer[vmpu.ridx] >= 0xF8 && vmpu.buffer[vmpu.ridx] != 0xFF )
+            continue;
+        /* a stray end-of-sysex without a running sysex is ignored */
+        if ( vmpu.buffer[vmpu.ridx] == 0xF7 && vmpu.status != 0xF )
+            continue;
         if ( (vmpu.buffer[vmpu.ridx] & 0x80) && vmpu.buffer[vmpu.ridx] != 0xF7 ) {
             vmpu.status = vmpu.buffer[vmpu.ridx] >> 4;
             vmpu.channel = vmpu.buffer[vmpu.ridx] & 0xf;
@@ -159,7 +289,7 @@ void VMPU_Process_Messages(void)
                     vmpu.data[0] = vmpu.buffer[vmpu.ridx];
                 else {
                     /* second byte (velocity) currently not used */
-                    tsf_channel_note_off(tsfrenderer, vmpu.channel, vmpu.data[0]);
+                    tsfext_note_off(tsfrenderer, vmpu.channel, vmpu.data[0]);
                     vmpu.didx = -1;
                 }
                 break;
@@ -167,7 +297,12 @@ void VMPU_Process_Messages(void)
                 if ( vmpu.didx == 0)
                     vmpu.data[0] = vmpu.buffer[vmpu.ridx];
                 else {
-                    tsf_channel_note_on(tsfrenderer, vmpu.channel, vmpu.data[0], vmpu.buffer[vmpu.ridx] / 127.0f);
+                    tsfext_note_on(tsfrenderer, vmpu.channel, vmpu.data[0], vmpu.buffer[vmpu.ridx] / 127.0f);
+                    /* the MT-32 rhythm part (channel 10) ignores note offs and many games never send
+                     * them for drums. Don't let looping drum samples sound forever.
+                     */
+                    if ( vmpu.channel == 9 && vmpu.buffer[vmpu.ridx] )
+                        tsfext_release_loops(tsfrenderer, vmpu.channel, vmpu.data[0]);
                     vmpu.didx = -1;
                 }
                 break;
@@ -180,6 +315,17 @@ void VMPU_Process_Messages(void)
                 }
                 break;
             case 0xC: /* program change +1 */
+                /* Games written for the MT-32 start sound effects without ever sending a note off,
+                 * because the MT-32 effect timbres decay by themselves. With a General MIDI sound
+                 * font these notes sustain/loop forever. A *different* program on the channel means
+                 * the old notes are finished, so release them (normal release, no cut-off).
+                 * Some games resend the same program all the time (tens of thousands of times in a
+                 * log); this must not touch the notes which are still sounding.
+                 */
+                if ( vmpu.prog[vmpu.channel] != vmpu.buffer[vmpu.ridx] ) {
+                    vmpu.prog[vmpu.channel] = vmpu.buffer[vmpu.ridx];
+                    tsf_channel_note_off_all(tsfrenderer, vmpu.channel);
+                }
                 tsf_channel_set_presetnumber(tsfrenderer, vmpu.channel, vmpu.buffer[vmpu.ridx], vmpu.channel == 0x9);
                 break;
             case 0xB:
@@ -297,6 +443,7 @@ void VMPU_Init( int freq )
     else if ( tsfrenderer = tsf_load_filename(gvars.soundfont) ) {
         int channel = 0;
         memset( &vmpu, 0, sizeof (vmpu ) );
+        memset( vmpu.prog, 0xff, sizeof(vmpu.prog) );
         printf("TSF: soundfont %s [presets=%d]\n", gvars.soundfont, tsf_get_presetcount(tsfrenderer) );
         if (gvars.voices != VOICES_DEFAULT)
             printf("TSF: voice limit=%d\n", gvars.voices);
@@ -314,6 +461,10 @@ void VMPU_Init( int freq )
 void VMPU_Exit( void )
 //////////////////////
 {
+#ifdef _DEBUG
+    dbgprintf(( "VMPU_Exit: midi bytes buffered=%u dropped(buffer full)=%u, sysex msgs=%u ( data bytes buffered=%u, skipped=%u ), max status reads in a row=%u, ACKs supplied=%u\n",
+               dbg_bytes, dbg_dropped, dbg_sysex, dbg_sxbytes, dbg_sxdropped, dbg_maxpolls, dbg_unstuck ));
+#endif
 #if SOUNDFONT
     if ( tsfrenderer) {
         tsf *tmp = tsfrenderer;
